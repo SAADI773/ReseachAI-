@@ -1,11 +1,14 @@
 """Citation formatting for ResearchAI (Member 1).
 
 Turns a paper (the common dictionary format from search.py) into a
-reference in BibTeX, APA or IEEE style.
+reference in BibTeX, APA or IEEE style, and saves citations in SQLite.
 
 Main functions:
-    format_citation(paper, style)           -> one citation text
-    export_bibliography(papers, style)      -> a whole reference list
+    format_citation(paper, style)                  -> one citation text
+    export_bibliography(papers, style)             -> a whole reference list
+    save_citation(paper_id, style, session_id)     -> format and save in the database
+    get_bibliography(session_id, style)            -> reference list of a saved session
+    remove_citation(paper_id, session_id)          -> remove a paper from a bibliography
 
 Known limit: names arrive as "First Last". If a surname has two words
 (for example "Espinosa Anke") the code cannot always know, except for
@@ -13,6 +16,11 @@ common particles like van, von, de, bin, al.
 """
 import re
 import unicodedata
+
+try:  # when imported as part of the package (uvicorn app.main:app)
+    from app.search import get_connection, get_paper, save_papers
+except ImportError:  # when run directly: python app\citations.py
+    from search import get_connection, get_paper, save_papers
 
 SUPPORTED_STYLES = ("bibtex", "apa", "ieee")
 
@@ -267,6 +275,84 @@ def export_bibliography(papers, style="apa"):
 
 
 # ---------------------------------------------------------------
+# SQLite: save and read citations (the table `citations` in schema.sql)
+# session_id can be None (a bibliography that is not tied to a session).
+# If session_id is a number, that session must exist in `sessions`.
+# ---------------------------------------------------------------
+def save_citation(paper_id, style="apa", session_id=None, connection=None):
+    """Format the saved paper and save its citation. Saving again updates it.
+
+    The paper must already be saved (save_papers in search.py).
+    Returns the citation text, or None if the paper is not in the database.
+    """
+    style = _check_style(style)
+    own_connection = connection is None
+    connection = connection or get_connection()
+    try:
+        paper = get_paper(paper_id, connection)
+        if paper is None:
+            return None
+        text = format_citation(paper, style)
+
+        existing = connection.execute(
+            "SELECT citation_id FROM citations WHERE paper_id = ? AND style = ? AND session_id IS ?",
+            (paper_id, style, session_id),
+        ).fetchone()
+        if existing:
+            connection.execute(
+                "UPDATE citations SET citation_text = ? WHERE citation_id = ?",
+                (text, existing["citation_id"]),
+            )
+        else:
+            connection.execute(
+                "INSERT INTO citations (session_id, paper_id, style, citation_text) VALUES (?, ?, ?, ?)",
+                (session_id, paper_id, style, text),
+            )
+        connection.commit()
+        return text
+    finally:
+        if own_connection:
+            connection.close()
+
+
+def get_bibliography(session_id=None, style="apa", connection=None):
+    """Return the reference list of a session in the chosen style (text).
+
+    All papers cited in this session are included, in the order they were added.
+    """
+    style = _check_style(style)
+    own_connection = connection is None
+    connection = connection or get_connection()
+    try:
+        rows = connection.execute(
+            "SELECT paper_id FROM citations WHERE session_id IS ? "
+            "GROUP BY paper_id ORDER BY MIN(citation_id)",
+            (session_id,),
+        ).fetchall()
+        papers = [get_paper(row["paper_id"], connection) for row in rows]
+    finally:
+        if own_connection:
+            connection.close()
+    return export_bibliography([p for p in papers if p], style)
+
+
+def remove_citation(paper_id, session_id=None, connection=None):
+    """Remove a paper from a session's bibliography. Returns how many rows were removed."""
+    own_connection = connection is None
+    connection = connection or get_connection()
+    try:
+        cursor = connection.execute(
+            "DELETE FROM citations WHERE paper_id = ? AND session_id IS ?",
+            (paper_id, session_id),
+        )
+        connection.commit()
+        return cursor.rowcount
+    finally:
+        if own_connection:
+            connection.close()
+
+
+# ---------------------------------------------------------------
 # Quick manual test: python app\citations.py
 # ---------------------------------------------------------------
 if __name__ == "__main__":
@@ -317,6 +403,7 @@ if __name__ == "__main__":
         },
     ]
 
+    # Test 1: formatting (no database, no internet)
     for style in SUPPORTED_STYLES:
         print(f"===== {style.upper()} (first paper) =====")
         print(format_citation(sample_papers[0], style))
@@ -333,3 +420,24 @@ if __name__ == "__main__":
         format_citation(sample_papers[0], "mla")
     except ValueError as error:
         print("Wrong style test OK:", error)
+
+    # Test 2: database (temporary database in memory, no internet)
+    test_db = get_connection(":memory:")
+    save_papers(sample_papers, test_db)
+    test_db.execute("INSERT INTO sessions (title) VALUES ('Test session')")
+    test_db.commit()
+    session = 1
+
+    print("\n===== DATABASE TEST =====")
+    save_citation("arxiv:2309.15217", "apa", session, test_db)
+    save_citation("s2:abc123", "apa", session, test_db)
+    save_citation("s2:abc123", "ieee", session, test_db)
+    save_citation("s2:abc123", "apa", session, test_db)  # again: must NOT create a copy
+    print("Unknown paper returns:", save_citation("nope:0", "apa", session, test_db))
+    count = test_db.execute("SELECT COUNT(*) FROM citations").fetchone()[0]
+    print(f"Rows in citations: {count} (expected 3)")
+    print("\nBibliography of session 1 (IEEE):")
+    print(get_bibliography(session, "ieee", test_db))
+    print("\nRemoved:", remove_citation("s2:abc123", session, test_db), "rows (expected 2)")
+    print("Papers left in bibliography:", get_bibliography(session, "apa", test_db).count("(20"), "(expected 1)")
+    test_db.close()
