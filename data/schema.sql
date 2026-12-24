@@ -44,7 +44,8 @@ CREATE TABLE IF NOT EXISTS documents (
     session_id   INTEGER REFERENCES sessions(session_id) ON DELETE SET NULL,
     filename     TEXT NOT NULL,
     page_count   INTEGER NOT NULL DEFAULT 0,
-    uploaded_at  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    uploaded_at  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    file_hash    TEXT NOT NULL DEFAULT ''  -- SHA-256, stops duplicate uploads
 );
 
 -- ---------------------------------------------------------------
